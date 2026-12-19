@@ -1,0 +1,5 @@
+Sorting by NonPaged Pool Consumed
+
+Tag  Allocs   Frees    Diff   Bytes      Per Alloc
+FlwT  48210    1205   47005   14101500         300
+WfpC   1024    1020       4       1024         256

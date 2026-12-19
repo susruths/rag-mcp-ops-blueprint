@@ -1,0 +1,43 @@
+# --- Secrets & Local Environment Config ---
+.env
+.env.*
+!.env.example
+
+# --- Python / uv / Testing ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# --- Crash Dumps & Debug Artifacts (DO NOT COMMIT REAL DUMPS) ---
+*.dmp
+*.mdmp
+*.hdmp
+*.pdb
+*.etl
+*.log
+*.tmp
+
+# --- Local Vector DB / Model / Docker Data ---
+qdrant_storage/
+data/
+models/
+*.gguf
+*.safetensors
+*.bin
+
+# --- OS & IDE Files (Linux + Windows) ---
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

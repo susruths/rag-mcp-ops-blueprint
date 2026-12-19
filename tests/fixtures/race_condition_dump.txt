@@ -1,0 +1,6 @@
+Windows 10 Kernel Version 22621 MP (16 procs) Free x64
+BugCheck D1, {deadbeef00000018, 2, 0, fffff8024a123450}
+MODULE_NAME: mynetdrv
+SYMBOL_NAME: mynetdrv!FlowTableLookup+0x42
+fffff802`4a123450 fffff802`4a121100 mynetdrv!FlowTableLookup+0x42
+fffff802`4a121100 fffff802`4a120890 mynetdrv!ClassifyCalloutFn+0x118
