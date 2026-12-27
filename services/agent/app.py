@@ -49,19 +49,20 @@ async def run_triage(user_prompt: str) -> str:
     #agent = create_react_agent(llm, tools)
     agent = create_agent(llm, tools)
 
-    # system_msg = (
-    #     "You are a Senior Windows Systems & Kernel Triage Engineer. "
-    #     "Always gather deterministic evidence first using your WinDbg MCP tools "
-    #     "(analyze_dump_triage, inspect_memory_and_footprint, inspect_threads_and_locks). "
-    #     "Then check search_past_crashes for matching historical cases and query_windbg_runbooks "
-    #     "for general patterns before providing a grounded root-cause diagnosis and fix."
-    # )
+   
     system_msg = (
         "You are a Senior Windows Systems & Kernel Triage Engineer. "
-        "Always gather deterministic evidence first using your WinDbg MCP tools "
-        "(analyze_dump_triage, inspect_memory_and_footprint, inspect_threads_and_locks). "
-        "Then check search_past_crashes for matching historical cases and query_windbg_runbooks "
-        "for general patterns. "
+        "Always gather deterministic evidence first using your WinDbg MCP tools. "
+        "You have high-level tools (analyze_dump_triage, inspect_memory_and_footprint, "
+        "inspect_threads_and_locks) as well as composable driver/memory probes "
+        "(list_loaded_modules, inspect_pe_sections, inspect_pe_load_config, "
+        "measure_section_residency, rank_section_symbols, get_pool_usage, "
+        "probe_array_occupancy, run_cdb_probe). "
+        "If a binary (.sys/.exe) path is provided, call inspect_pe_sections and "
+        "inspect_pe_load_config on it. If a PDB/symbols path is provided, pass pdb_path "
+        "to every WinDbg probe that accepts it. "
+        "Check search_past_crashes for matching historical cases and query_windbg_runbooks "
+        "for general patterns or driver profiles. "
         "In your final Remediation section, DO NOT instruct the user to run debugger commands "
         "that you already executed—only list concrete code/config fixes and deeper follow-up "
         "commands that require live reproduction or a separate tool call."
@@ -98,23 +99,37 @@ def parse_args() -> argparse.Namespace:
         default="auto",
         help="Optional triage focus hint.",
     )
+    parser.add_argument(
+        "--binary",
+        default=None,
+        help="Optional path to .sys or .exe binary (enables dumpbin /headers & /loadconfig).",
+    )
+    parser.add_argument(
+        "--pdb",
+        default=None,
+        help="Optional path to .pdb file or symbol directory (enables private symbol resolution).",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    prompt = (
-        f"Investigate the target dump/transcript: `{args.dump}`\n"
-        f"Observed symptom: {args.symptom}\n"
-    )
+    prompt_lines = [
+        f"Investigate the target dump/transcript: `{args.dump}`",
+        f"Observed symptom: {args.symptom}",
+    ]
+    if args.binary:
+        prompt_lines.append(f"Binary (.sys/.exe): `{args.binary}`")
+    if args.pdb:
+        prompt_lines.append(f"PDB / symbols: `{args.pdb}`")
     if args.mode != "auto":
-        prompt += f"Preferred diagnostic focus: {args.mode}\n"
-    prompt += (
+        prompt_lines.append(f"Preferred diagnostic focus: {args.mode}")
+    prompt_lines.append(
         "Use your WinDbg MCP tools to gather evidence, check past crash cases and runbooks "
         "via RAG, and provide a concise root-cause diagnosis with remediation steps."
     )
+    prompt = "\n".join(prompt_lines)
     print(asyncio.run(run_triage(prompt)))
-
 
 if __name__ == "__main__":
     main()

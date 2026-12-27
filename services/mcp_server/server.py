@@ -1,9 +1,26 @@
+from __future__ import annotations
 import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
+from typing import Any
+
+from services.mcp_server.parsers import (
+    measure_section_symbols,
+    parse_load_config,
+    parse_module_base,
+    parse_pool_used,
+    parse_pte_residence,
+    parse_sections,
+    parse_symbol_list,
+    summarize_sections,
+)
+from services.mcp_server.runners import run_cdb, run_dumpbin
+
+
+
 
 mcp = FastMCP("rag-mcp-ops-blueprint")
 
@@ -18,6 +35,247 @@ if TARGET_REPO_PATH:
     repo_triage = Path(TARGET_REPO_PATH) / "docs" / "triage"
     RUNBOOK_DIRS.append(repo_triage)
     CRASH_CASE_DIRS.append(repo_triage / "past_crashes")
+
+
+
+@mcp.tool()
+def probe_array_occupancy(
+    dump_path: str,
+    module_name: str,
+    symbol: str,
+    mode: str,
+    count: int,
+    stride: int,
+    value_offset: int = 0,
+    pdb_path: str | None = None,
+) -> dict[str, Any]:
+    """Measure occupancy/load factor for a kernel array or hash table.
+
+    mode:
+      - "counter_u32": reads DWORD at (symbol + i*stride + value_offset); tracks lit, sum, max.
+      - "ptr_nonnull": counts non-null pointers at (symbol + i*stride).
+      - "list_entry_head": counts LIST_ENTRY buckets where Flink != &bucket[i].
+    """
+    if count <= 0 or stride <= 0:
+        return {"error": "count and stride must be positive integers."}
+
+    sym_expr = f"{module_name}!{symbol}"
+    init_cmd = "r $t1 = 0; r $t2 = 0; r $t3 = 0;"
+
+    if mode == "counter_u32":
+        loop_cmd = (
+            f".for (r $t0 = 0; @$t0 < {count}; r $t0 = @$t0 + 1) {{ "
+            f"r $t13 = dwo({sym_expr} + @$t0 * {stride} + {value_offset}); "
+            f".if (@$t13 > 0) {{ r $t1 = @$t1 + 1; r $t2 = @$t2 + @$t13; "
+            f".if (@$t13 > @$t3) {{ r $t3 = @$t13 }} }} }}"
+        )
+        print_cmd = '.printf "OCCUPANCY_RESULT %I64d %I64d %I64d\\n", @$t1, @$t2, @$t3'
+    elif mode == "ptr_nonnull":
+        loop_cmd = (
+            f".for (r $t0 = 0; @$t0 < {count}; r $t0 = @$t0 + 1) {{ "
+            f"r $t13 = poi({sym_expr} + @$t0 * {stride}); "
+            f".if (@$t13 != 0) {{ r $t1 = @$t1 + 1 }} }}"
+        )
+        print_cmd = '.printf "OCCUPANCY_RESULT %I64d -1 -1\\n", @$t1'
+    elif mode == "list_entry_head":
+        loop_cmd = (
+            f".for (r $t0 = 0; @$t0 < {count}; r $t0 = @$t0 + 1) {{ "
+            f"r $t13 = poi({sym_expr} + @$t0 * {stride}); "
+            f"r $t19 = {sym_expr} + @$t0 * {stride}; "
+            f".if (@$t13 != @ $t19) {{ r $t1 = @$t1 + 1 }} }}"
+        )
+        print_cmd = '.printf "OCCUPANCY_RESULT %I64d -1 -1\\n", @$t1'
+    else:
+        return {
+            "error": f"Unknown mode '{mode}'. Use 'counter_u32', 'ptr_nonnull', or 'list_entry_head'."
+        }
+
+    raw = run_cdb(
+        dump_path,
+        [".reload", init_cmd, loop_cmd, print_cmd],
+        pdb_path=pdb_path,
+        timeout_sec=180,
+    )
+    stats = parse_array_occupancy(raw, total_slots=count)
+    return {
+        "module_name": module_name,
+        "symbol": symbol,
+        "mode": mode,
+        **stats,
+    }
+
+
+@mcp.tool()
+def list_loaded_modules(
+    dump_path: str,
+    name_filter: str | None = None,
+    pdb_path: str | None = None,
+) -> dict[str, Any]:
+    """List loaded modules in a crash/memory dump, optionally filtered by substring."""
+    out = run_cdb(dump_path, [".reload", "lm"], pdb_path=pdb_path, timeout_sec=60)
+    lines = [
+        ln.strip()
+        for ln in out.splitlines()
+        if ln.strip() and (not name_filter or name_filter.lower() in ln.lower())
+    ]
+    return {"dump_path": dump_path, "count": len(lines), "modules": lines[:100]}
+
+
+@mcp.tool()
+def inspect_pe_sections(
+    sys_path: str | None = None,
+    dump_path: str | None = None,
+    module_name: str | None = None,
+    pdb_path: str | None = None,
+) -> dict[str, Any]:
+    """Inspect PE sections from a .sys file (dumpbin /headers) and/or loaded dump (!dh)."""
+    if not sys_path and not (dump_path and module_name):
+        return {
+            "error": "Provide sys_path, or provide both dump_path and module_name."
+        }
+
+    result: dict[str, Any] = {}
+    if sys_path:
+        raw = run_dumpbin(sys_path, "/headers")
+        sections = parse_sections(raw)
+        result["disk_sections"] = sections
+        result["disk_totals"] = summarize_sections(sections)
+
+    if dump_path and module_name:
+        raw = run_cdb(
+            dump_path,
+            [".reload", f"!dh {module_name}"],
+            pdb_path=pdb_path,
+            timeout_sec=60,
+        )
+        sections = parse_sections(raw)
+        result["loaded_sections"] = sections
+        result["loaded_totals"] = summarize_sections(sections)
+
+    return result
+
+
+@mcp.tool()
+def inspect_pe_load_config(sys_path: str) -> dict[str, Any]:
+    """Inspect PE load config (security cookie, SEH count, CFG/EHCONT guard flags)."""
+    raw = run_dumpbin(sys_path, "/loadconfig")
+    return {"sys_path": sys_path, "load_config": parse_load_config(raw)}
+
+
+@mcp.tool()
+def get_pool_usage(
+    dump_path: str,
+    tags: list[str] | None = None,
+    top_n: int = 25,
+    pdb_path: str | None = None,
+) -> dict[str, Any]:
+    """Query !poolused from a kernel dump, optionally filtering to specific 4-char tags."""
+    raw = run_cdb(dump_path, ["!poolused"], pdb_path=pdb_path, timeout_sec=90)
+    rows = parse_pool_used(raw, tags=tags, top_n=top_n)
+    return {"dump_path": dump_path, "count": len(rows), "tags": rows}
+
+
+@mcp.tool()
+def measure_section_residency(
+    dump_path: str,
+    module_name: str,
+    section_name: str = ".data",
+    max_pages: int = 4096,
+    pdb_path: str | None = None,
+) -> dict[str, Any]:
+    """Walk PTEs for a module section (e.g. .data) to count physically resident 4 KB pages."""
+    meta_out = run_cdb(
+        dump_path,
+        [".reload", f"lm vm {module_name}", f"!dh {module_name}"],
+        pdb_path=pdb_path,
+        timeout_sec=60,
+    )
+    base = parse_module_base(meta_out, module_name)
+    sections = parse_sections(meta_out)
+    target = next((s for s in sections if s["name"] == section_name), None)
+    if not base or not target:
+        return {
+            "error": f"Could not resolve base address or section '{section_name}' for '{module_name}'."
+        }
+
+    start = base + int(target["virtual_address"])
+    total_bytes = min(int(target["virtual_size"]), max_pages * 0x1000)
+    end = start + total_bytes
+    pte_cmd = (
+        f".for (r $t0 = 0x{start:X}; @$t0 < 0x{end:X}; r $t0 = @$t0 + 0x1000) "
+        "{ !pte @$t0; }"
+    )
+    pte_out = run_cdb(dump_path, [".reload", pte_cmd], pdb_path=pdb_path, timeout_sec=180)
+    residency = parse_pte_residence(pte_out)
+    return {
+        "module_name": module_name,
+        "section_name": section_name,
+        "base_address": f"0x{base:016x}",
+        "section_start": f"0x{start:016x}",
+        "scanned_bytes": total_bytes,
+        **residency,
+    }
+
+
+@mcp.tool()
+def rank_section_symbols(
+    dump_path: str,
+    module_name: str,
+    section_name: str = ".data",
+    top_n: int = 25,
+    pdb_path: str | None = None,
+) -> dict[str, Any]:
+    """Rank largest static/global symbols in a module section via address-gap sizing."""
+    meta_out = run_cdb(
+        dump_path,
+        [".reload", f"lm vm {module_name}", f"!dh {module_name}"],
+        pdb_path=pdb_path,
+        timeout_sec=60,
+    )
+    base = parse_module_base(meta_out, module_name)
+    sections = parse_sections(meta_out)
+    target = next((s for s in sections if s["name"] == section_name), None)
+    if not base or not target:
+        return {
+            "error": f"Could not resolve base address or section '{section_name}' for '{module_name}'."
+        }
+
+    start = base + int(target["virtual_address"])
+    end = start + int(target["virtual_size"])
+    sym_out = run_cdb(
+        dump_path,
+        [".reload", f"x {module_name}!*"],
+        pdb_path=pdb_path,
+        timeout_sec=120,
+    )
+    symbols = parse_symbol_list(sym_out)
+    ranked = measure_section_symbols(symbols, start, end, top_n=top_n)
+    return {
+        "module_name": module_name,
+        "section_name": section_name,
+        "total_symbols_seen": len(symbols),
+        "contributors": ranked,
+    }
+
+
+@mcp.tool()
+def run_cdb_probe(
+    dump_path: str,
+    command: str,
+    max_lines: int = 150,
+    pdb_path: str | None = None,
+) -> dict[str, Any]:
+    """Run a targeted read-only cdb.exe command when mid-level probes need follow-up."""
+    raw = run_cdb(dump_path, [".reload", command], pdb_path=pdb_path, timeout_sec=90)
+    lines = raw.splitlines()
+    truncated = len(lines) > max_lines
+    return {
+        "command": command,
+        "truncated": truncated,
+        "total_lines": len(lines),
+        "output": "\n".join(lines[:max_lines]),
+    }
+
 
 
 def _run_cdb(target_path: str, debugger_commands: str) -> str:
