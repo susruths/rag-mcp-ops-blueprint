@@ -14,7 +14,9 @@ def test_analyze_dump_triage_extracts_bugcheck_and_symbol():
 
 
 def test_inspect_memory_and_footprint_finds_pool_tag():
-    res = inspect_memory_and_footprint("tests/fixtures/driver_pool_footprint.txt", mode="kernel_pool")
+    res = inspect_memory_and_footprint(
+        "tests/fixtures/driver_pool_footprint.txt", mode="kernel_pool"
+    )
     assert len(res["top_pool_allocations"]) == 2
     first = res["top_pool_allocations"][0]
     assert first["tag"] == "FlwT"
@@ -30,12 +32,16 @@ def test_query_windbg_runbooks_matches_pool_leak():
 
 
 def test_search_past_crashes_boosts_exact_metadata():
-    hits = search_past_crashes(fault_code="0xD1", module="mynetdrv", symbol="FlowTableLookup")
+    hits = search_past_crashes(
+        fault_code="0xD1", module="mynetdrv", symbol="FlowTableLookup"
+    )
     assert len(hits) >= 1
     assert hits[0]["case_id"] == "CRASH-2026-041"
 
 
 def test_search_past_crashes_finds_shared_ptr_cycle():
-    hits = search_past_crashes(symbol="ClientSession::`vftable'", symptom="active_sessions 0 heap leak")
+    hits = search_past_crashes(
+        symbol="ClientSession::`vftable'", symptom="active_sessions 0 heap leak"
+    )
     assert len(hits) >= 1
     assert hits[0]["case_id"] == "LEAK-2026-019"

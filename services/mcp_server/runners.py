@@ -39,7 +39,9 @@ def resolve_dumpbin_path(explicit_path: str | None = None) -> str:
         if candidate and Path(candidate).is_file():
             return candidate
 
-    vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
+    vswhere = Path(
+        r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+    )
     if vswhere.is_file():
         res = subprocess.run(
             [str(vswhere), "-latest", "-property", "installationPath"],
@@ -52,7 +54,9 @@ def resolve_dumpbin_path(explicit_path: str | None = None) -> str:
         if install_root:
             msvc_dir = Path(install_root) / "VC" / "Tools" / "MSVC"
             if msvc_dir.is_dir():
-                matches = sorted(msvc_dir.glob("*/bin/Hostx64/x64/dumpbin.exe"), reverse=True)
+                matches = sorted(
+                    msvc_dir.glob("*/bin/Hostx64/x64/dumpbin.exe"), reverse=True
+                )
                 if matches:
                     return str(matches[0])
 
@@ -63,7 +67,9 @@ def resolve_dumpbin_path(explicit_path: str | None = None) -> str:
     )
 
 
-def build_symbol_path(pdb_path: str | None = None, base_symbol_path: str | None = None) -> str:
+def build_symbol_path(
+    pdb_path: str | None = None, base_symbol_path: str | None = None
+) -> str:
     """Prepend a local .pdb directory to the configured WinDbg symbol path."""
     base = base_symbol_path or os.getenv("SYMBOL_PATH") or DEFAULT_SYMBOL_PATH
     if not pdb_path:
@@ -112,7 +118,11 @@ def run_cdb(
             timeout=timeout_sec,
             check=False,
         )
-        return log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else ""
+        return (
+            log_file.read_text(encoding="utf-8", errors="replace")
+            if log_file.is_file()
+            else ""
+        )
 
 
 def run_dumpbin(

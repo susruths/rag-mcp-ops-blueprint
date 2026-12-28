@@ -153,7 +153,7 @@ def parse_load_config(output: str) -> dict[str, Any]:
             result["ehcont_rva"] = m.group(1)
         if m := re.search(r"(\d+)\s+EH Continuation Count", line):
             result["ehcont_count"] = int(m.group(1))
-        
+
         # if m := re.search(r"EH Continuation RVA\s+([0-9A-Fa-f]+)", line):
         #     result["ehcont_rva"] = m.group(1)
         # if m := re.search(r"EH Continuation Count\s+(\d+)", line):
@@ -203,12 +203,15 @@ def parse_pool_used(
 def parse_module_base(output: str, module_name: str) -> int:
     """Extract module load base address from `lm vm <module>` output."""
     escaped = re.escape(module_name)
-    pat = re.compile(rf"^([0-9A-Fa-f]{{16}})\s+[0-9A-Fa-f]{{16}}\s+{escaped}\b", re.I)
+    pat = re.compile(
+        rf"^([0-9A-Fa-f]{{16}})\s+[0-9A-Fa-f]{{16}}\s+{escaped}\b", re.IGNORECASE
+    )
     for raw_line in output.splitlines():
         line = raw_line.replace("`", "").strip()
         if m := pat.match(line):
             return int(m.group(1), 16)
     return 0
+
 
 def parse_array_occupancy(output: str, total_slots: int) -> dict[str, Any]:
     """Parse output from the generic `.for` occupancy probe."""
@@ -225,7 +228,9 @@ def parse_array_occupancy(output: str, total_slots: int) -> dict[str, Any]:
             break
 
     load_factor_pct = (
-        round((lit_slots * 100.0) / total_slots, 3) if total_slots > 0 and lit_slots >= 0 else 0.0
+        round((lit_slots * 100.0) / total_slots, 3)
+        if total_slots > 0 and lit_slots >= 0
+        else 0.0
     )
     return {
         "lit_slots": lit_slots,
@@ -234,6 +239,7 @@ def parse_array_occupancy(output: str, total_slots: int) -> dict[str, Any]:
         "max_depth": max_depth if max_depth >= 0 else None,
         "load_factor_pct": load_factor_pct,
     }
+
 
 def parse_pte_residence(output: str) -> dict[str, int]:
     """Count resident vs. non-resident 4 KB pages from a `.for { !pte }` walk."""
@@ -294,7 +300,11 @@ def measure_section_symbols(
     sized: list[dict[str, Any]] = []
     for i, sym in enumerate(in_section):
         addr = int(sym["address"])
-        next_addr = int(in_section[i + 1]["address"]) if i + 1 < len(in_section) else section_end
+        next_addr = (
+            int(in_section[i + 1]["address"])
+            if i + 1 < len(in_section)
+            else section_end
+        )
         size = next_addr - addr
         if size > 0:
             sized.append(

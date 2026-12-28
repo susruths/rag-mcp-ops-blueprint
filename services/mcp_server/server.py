@@ -1,15 +1,17 @@
 from __future__ import annotations
+
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
+
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
-from typing import Any
 
 from services.mcp_server.parsers import (
     measure_section_symbols,
+    parse_array_occupancy,
     parse_load_config,
     parse_module_base,
     parse_pool_used,
@@ -39,7 +41,6 @@ if TARGET_REPO_PATH:
     repo_triage = Path(TARGET_REPO_PATH) / "docs" / "triage"
     RUNBOOK_DIRS.append(repo_triage)
     CRASH_CASE_DIRS.append(repo_triage / "past_crashes")
-
 
 
 @mcp.tool()
@@ -135,9 +136,7 @@ def inspect_pe_sections(
 ) -> dict[str, Any]:
     """Inspect PE sections from a .sys file (dumpbin /headers) and/or loaded dump (!dh)."""
     if not sys_path and not (dump_path and module_name):
-        return {
-            "error": "Provide sys_path, or provide both dump_path and module_name."
-        }
+        return {"error": "Provide sys_path, or provide both dump_path and module_name."}
 
     result: dict[str, Any] = {}
     if sys_path:
@@ -210,7 +209,9 @@ def measure_section_residency(
         f".for (r $t0 = 0x{start:X}; @$t0 < 0x{end:X}; r $t0 = @$t0 + 0x1000) "
         "{ !pte @$t0; }"
     )
-    pte_out = run_cdb(dump_path, [".reload", pte_cmd], pdb_path=pdb_path, timeout_sec=180)
+    pte_out = run_cdb(
+        dump_path, [".reload", pte_cmd], pdb_path=pdb_path, timeout_sec=180
+    )
     residency = parse_pte_residence(pte_out)
     return {
         "module_name": module_name,
@@ -262,7 +263,9 @@ def rank_section_symbols(
         "contributors": ranked,
     }
 
+
 MAX_PROBE_CHARS = 2500
+
 
 # Strip common noise lines from CDB output before further processing.
 # saves the model from processing irrelevant CDB output lines.
@@ -287,10 +290,9 @@ def _strip_cdb_noise(lines: list[str]) -> list[str]:
         "*** WARNING:",
     )
     return [
-        ln
-        for ln in lines
-        if ln.strip() and not any(s in ln for s in skip_substrings)
+        ln for ln in lines if ln.strip() and not any(s in ln for s in skip_substrings)
     ]
+
 
 @mcp.tool()
 def run_cdb_probe(
@@ -317,11 +319,12 @@ def run_cdb_probe(
         "output": joined,
     }
 
+
 def _build_symbol_path(pdb_path: str = "") -> str | None:
     parts = [p for p in (pdb_path.strip(), TARGET_SYMBOL_PATH, BASE_SYMBOL_PATH) if p]
     return ";".join(parts) if parts else None
 
-from services.mcp_server.runners import run_cdb
+
 def _run_cdb(
     target_path: str,
     debugger_commands: str,
@@ -347,9 +350,10 @@ def _run_cdb(
             pdb_path=pdb_path,
             timeout_sec=timeout_sec,
         )
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [{"error": f"Command failed: {exc}"}]
+    except Exception as exc: # noqa: BLE001
         return f"ERROR: {exc}"
-
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -378,7 +382,9 @@ def analyze_dump_triage(target_path: str) -> dict:
     if raw.startswith("ERROR:"):
         return {"error": raw}
 
-    bugcheck = re.findall(r"(BugCheck\s+[0-9a-fA-Fx]+|ExceptionCode:\s*[0-9a-fA-Fx]+)", raw)
+    bugcheck = re.findall(
+        r"(BugCheck\s+[0-9a-fA-Fx]+|ExceptionCode:\s*[0-9a-fA-Fx]+)", raw
+    )
     faulting_mod = re.findall(r"MODULE_NAME:\s*(\S+)", raw)
     faulting_sym = re.findall(r"SYMBOL_NAME:\s*(\S+)", raw)
     stack_lines = [
@@ -395,6 +401,7 @@ def analyze_dump_triage(target_path: str) -> dict:
         "call_stack": stack_lines[:12],
         "raw_excerpt": raw[:2500],
     }
+
 
 def _parse_hex_kb_or_int(val: str) -> int:
     """Parse WinDbg '!heap -s' hex/decimal byte counts (e.g. '1a400' or '24576')."""
@@ -419,16 +426,16 @@ def _parse_heap_summary(raw_output: str) -> list[dict]:
     # Heap     Flags   Reserv  Commit  Virt   Free  List  UCR  Virt  Lock  Fast
     # 0000023d76d90000 00000002 00100000 00045000 ...
     row_re = re.compile(
-        r"^\s*([0-9a-fA-F]{8,16})\s+"   # Heap handle
-        r"([0-9a-fA-F]+)\s+"            # Flags
-        r"([0-9a-fA-F]+)\s+"            # Reserved (hex)
-        r"([0-9a-fA-F]+)\s+"            # Committed (hex)
-        r"([0-9a-fA-F]+)\s+"            # Virtual (hex)
-        r"([0-9a-fA-F]+)",              # Free (hex)
+        r"^\s*([0-9a-fA-F]{8,16})\s+"  # Heap handle
+        r"([0-9a-fA-F]+)\s+"  # Flags
+        r"([0-9a-fA-F]+)\s+"  # Reserved (hex)
+        r"([0-9a-fA-F]+)\s+"  # Committed (hex)
+        r"([0-9a-fA-F]+)\s+"  # Virtual (hex)
+        r"([0-9a-fA-F]+)",  # Free (hex)
         re.MULTILINE,
     )
     for m in row_re.finditer(raw_output):
-        handle, flags, reserv, commit, virt, free = m.groups()
+        handle, flags, reserv, commit, _virt, free = m.groups()
         commit_bytes = _parse_hex_kb_or_int(commit)
         heaps.append(
             {
@@ -451,11 +458,11 @@ def _parse_heap_stat(raw_output: str, top_n: int = 10) -> list[dict]:
     #    144   20201    32      0  0 (32-20201,...)
     #   2064   20099   166      0  0 (166-20099,...)
     bucket_re = re.compile(
-        r"^\s*(\d+)\s+"      # Block size (bytes, decimal)
-        r"(\d+)\s+"          # Busy blocks (decimal)
-        r"(\d+)\s+"          # LFH segments
-        r"(\d+)\s+"          # Empty segments
-        r"(\d+)\s*\(",       # Affinity (before distribution parens)
+        r"^\s*(\d+)\s+"  # Block size (bytes, decimal)
+        r"(\d+)\s+"  # Busy blocks (decimal)
+        r"(\d+)\s+"  # LFH segments
+        r"(\d+)\s+"  # Empty segments
+        r"(\d+)\s*\(",  # Affinity (before distribution parens)
         re.MULTILINE,
     )
     for m in bucket_re.finditer(raw_output):
@@ -474,6 +481,7 @@ def _parse_heap_stat(raw_output: str, top_n: int = 10) -> list[dict]:
         )
     entries.sort(key=lambda e: e["approx_bytes"], reverse=True)
     return entries[:top_n]
+
 
 @mcp.tool()
 def inspect_memory_and_footprint(
@@ -598,9 +606,7 @@ def inspect_heap_block_type(
     type_layouts: dict[str, str] = {}
     if include_dt and vtables:
         candidate_types = [
-            vt.removesuffix("::`vftable'")
-            for vt in vtables
-            if "_Ref_count" not in vt
+            vt.removesuffix("::`vftable'") for vt in vtables if "_Ref_count" not in vt
         ]
         # Fall back to the first vtable if only _Ref_count_* was seen
         if not candidate_types:
@@ -673,7 +679,11 @@ def query_windbg_runbooks(query: str) -> list[dict]:
                     )
 
     results.sort(key=lambda x: x["relevance_score"], reverse=True)
-    return results[:3] if results else [{"message": "No matching WinDbg playbook pattern found."}]
+    return (
+        results[:3]
+        if results
+        else [{"message": "No matching WinDbg playbook pattern found."}]
+    )
 
 
 @mcp.tool()
@@ -699,7 +709,10 @@ def search_past_crashes(
             score = 0
 
             # Exact metadata boosts
-            if fault_code and fault_code.lower() in meta.get("bugcheck_or_exception", "").lower():
+            if (
+                fault_code
+                and fault_code.lower() in meta.get("bugcheck_or_exception", "").lower()
+            ):
                 score += 5
             if module and module.lower() in meta.get("faulting_module", "").lower():
                 score += 4
@@ -725,7 +738,9 @@ def search_past_crashes(
                 )
 
     matches.sort(key=lambda x: x["relevance_score"], reverse=True)
-    return matches[:3] if matches else [{"message": "No matching past crash case found."}]
+    return (
+        matches[:3] if matches else [{"message": "No matching past crash case found."}]
+    )
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 import argparse
 import asyncio
 import os
+
 from dotenv import load_dotenv
+
+# from langgraph.prebuilt import create_react_agent
+from langchain.agents import create_agent
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
-#from langgraph.prebuilt import create_react_agent
-from langchain.agents import create_agent
 
 load_dotenv()
 
@@ -16,6 +18,7 @@ def build_llm():
     foundry_key = os.getenv("ANTHROPIC_FOUNDRY_API_KEY")
     if foundry_url and foundry_key:
         from langchain_anthropic import ChatAnthropic
+
         return ChatAnthropic(
             base_url=foundry_url,
             api_key=foundry_key,
@@ -27,7 +30,7 @@ def build_llm():
     return ChatOpenAI(
         base_url=os.getenv("LLM_BASE_URL", "http://localhost:11434/v1"),
         api_key=os.getenv("LLM_API_KEY", "not-needed"),
-        model=os.getenv("LLM_MODEL","qwen4:35b-a3b" ), #"qwen2.5:7b"
+        model=os.getenv("LLM_MODEL", "qwen4:35b-a3b"),  # "qwen2.5:7b"
         temperature=0.0,
     )
 
@@ -46,10 +49,9 @@ async def run_triage(user_prompt: str) -> str:
     )
 
     tools = await client.get_tools()
-    #agent = create_react_agent(llm, tools)
+    # agent = create_react_agent(llm, tools)
     agent = create_agent(llm, tools)
 
-   
     system_msg = (
         "You are a Senior Windows Systems & Kernel Triage Engineer. "
         "Always gather deterministic evidence first using your WinDbg MCP tools. "
@@ -90,7 +92,10 @@ async def run_triage(user_prompt: str) -> str:
                     for tc in tool_calls:
                         tc_len = len(str(tc))
                         total_chars += tc_len
-                        print(f"[{node_name}] -> tool_call: {tc['name']} ({tc_len} chars)", flush=True)
+                        print(
+                            f"[{node_name}] -> tool_call: {tc['name']} ({tc_len} chars)",
+                            flush=True,
+                        )
                 elif getattr(msg, "type", "") == "tool":
                     msg_len = len(content_str)
                     total_chars += msg_len
@@ -168,6 +173,7 @@ def main() -> None:
     )
     prompt = "\n".join(prompt_lines)
     print(asyncio.run(run_triage(prompt)))
+
 
 if __name__ == "__main__":
     main()
