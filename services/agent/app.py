@@ -39,7 +39,7 @@ async def run_triage(user_prompt: str) -> str:
         {
             "rag_mcp_ops": {
                 "command": "uv",
-                "args": ["run", "python", "services/mcp_server/server.py"],
+                "args": ["run", "python", "-m", "services.mcp_server.server"],
                 "transport": "stdio",
             }
         }
@@ -68,15 +68,53 @@ async def run_triage(user_prompt: str) -> str:
         "commands that require live reproduction or a separate tool call."
     )
 
-    result = await agent.ainvoke(
-        {
-            "messages": [
-                ("system", system_msg),
-                ("user", user_prompt),
-            ]
-        }
+    print(
+        f"[init] system_msg={len(system_msg)} chars, user_prompt={len(user_prompt)} chars, "
+        f"tool_schemas={sum(len(str(t)) for t in tools)} chars ({len(tools)} tools)",
+        flush=True,
     )
-    return result["messages"][-1].content
+
+    total_chars = len(system_msg) + len(user_prompt)
+    final_content = ""
+
+    async for event in agent.astream(
+        {"messages": [("system", system_msg), ("user", user_prompt)]},
+        stream_mode="updates",
+    ):
+        for node_name, update in event.items():
+            for msg in update.get("messages", []):
+                content_str = str(getattr(msg, "content", "") or "")
+                tool_calls = getattr(msg, "tool_calls", None)
+
+                if tool_calls:
+                    for tc in tool_calls:
+                        tc_len = len(str(tc))
+                        total_chars += tc_len
+                        print(f"[{node_name}] -> tool_call: {tc['name']} ({tc_len} chars)", flush=True)
+                elif getattr(msg, "type", "") == "tool":
+                    msg_len = len(content_str)
+                    total_chars += msg_len
+                    preview = content_str[:160].replace("\n", " ")
+                    print(
+                        f"[{node_name}] <- tool_result: {msg.name} = {msg_len:,} chars "
+                        f"(~{msg_len // 4:,} tok) | running={total_chars:,} chars | {preview}...",
+                        flush=True,
+                    )
+                elif content_str:
+                    total_chars += len(content_str)
+                    final_content = content_str
+
+    return final_content
+
+    # result = await agent.ainvoke(
+    #     {
+    #         "messages": [
+    #             ("system", system_msg),
+    #             ("user", user_prompt),
+    #         ]
+    #     }
+    # )
+    # return result["messages"][-1].content
 
 
 def parse_args() -> argparse.Namespace:

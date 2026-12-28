@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from typing import Any
 
@@ -19,17 +20,20 @@ from services.mcp_server.parsers import (
 )
 from services.mcp_server.runners import run_cdb, run_dumpbin
 
-
+REPO_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(REPO_ROOT / ".env")
 
 
 mcp = FastMCP("rag-mcp-ops-blueprint")
 
 TARGET_REPO_PATH = os.getenv("TARGET_REPO_PATH", "")
 TARGET_SYMBOL_PATH = os.getenv("TARGET_SYMBOL_PATH", "")
+BASE_SYMBOL_PATH = os.getenv("BASE_SYMBOL_PATH", "").strip()
 TARGET_DUMP_DIR = os.getenv("TARGET_DUMP_DIR", "")
 
-RUNBOOK_DIRS = [Path("data/runbooks")]
-CRASH_CASE_DIRS = [Path("data/crash_cases")]
+RUNBOOK_DIRS = [Path("data/runbooks"), Path("services/rag/playbooks")]
+PLAYBOOKS_DIRS = [Path("services/rag/playbooks")]
+CRASH_CASE_DIRS = [Path("data/crash_cases"), Path("services/rag/crash_cases")]
 
 if TARGET_REPO_PATH:
     repo_triage = Path(TARGET_REPO_PATH) / "docs" / "triage"
@@ -118,6 +122,7 @@ def list_loaded_modules(
         for ln in out.splitlines()
         if ln.strip() and (not name_filter or name_filter.lower() in ln.lower())
     ]
+    lines = _strip_cdb_noise(lines)
     return {"dump_path": dump_path, "count": len(lines), "modules": lines[:100]}
 
 
@@ -257,6 +262,35 @@ def rank_section_symbols(
         "contributors": ranked,
     }
 
+MAX_PROBE_CHARS = 2500
+
+# Strip common noise lines from CDB output before further processing.
+# saves the model from processing irrelevant CDB output lines.
+def _strip_cdb_noise(lines: list[str]) -> list[str]:
+    skip_substrings = (
+        "Opened log file",
+        "Preparing the environment",
+        "ExtensionRepository",
+        "UseExperimentalFeature",
+        "AllowNugetExeUpdate",
+        "Nuget",
+        "Use !epm",
+        "Symbol search path is:",
+        "Executable search path is:",
+        "Windows ",
+        "Copyright ",
+        "Microsoft (R) Windows Debugger",
+        "Loading Dump File",
+        "User Mini Dump File",
+        "SymbolPath",
+        "Deferred",
+        "*** WARNING:",
+    )
+    return [
+        ln
+        for ln in lines
+        if ln.strip() and not any(s in ln for s in skip_substrings)
+    ]
 
 @mcp.tool()
 def run_cdb_probe(
@@ -267,20 +301,33 @@ def run_cdb_probe(
 ) -> dict[str, Any]:
     """Run a targeted read-only cdb.exe command when mid-level probes need follow-up."""
     raw = run_cdb(dump_path, [".reload", command], pdb_path=pdb_path, timeout_sec=90)
-    lines = raw.splitlines()
-    truncated = len(lines) > max_lines
+    clean_lines = _strip_cdb_noise(raw.splitlines())
+
+    line_truncated = len(clean_lines) > max_lines
+    joined = "\n".join(clean_lines[:max_lines])
+
+    char_truncated = len(joined) > MAX_PROBE_CHARS
+    if char_truncated:
+        joined = joined[:MAX_PROBE_CHARS] + "\n... [truncated at 2500 chars]"
+
     return {
         "command": command,
-        "truncated": truncated,
-        "total_lines": len(lines),
-        "output": "\n".join(lines[:max_lines]),
+        "truncated": line_truncated or char_truncated,
+        "total_lines": len(clean_lines),
+        "output": joined,
     }
 
+def _build_symbol_path(pdb_path: str = "") -> str | None:
+    parts = [p for p in (pdb_path.strip(), TARGET_SYMBOL_PATH, BASE_SYMBOL_PATH) if p]
+    return ";".join(parts) if parts else None
 
-
-def _run_cdb(target_path: str, debugger_commands: str) -> str:
-    import sys
-    print(f"[DEBUG _run_cdb] target={target_path} cmds={debugger_commands}", file=sys.stderr, flush=True)
+from services.mcp_server.runners import run_cdb
+def _run_cdb(
+    target_path: str,
+    debugger_commands: str,
+    pdb_path: str | None = None,
+    timeout_sec: int = 180,
+) -> str:
     path = Path(target_path)
     if not path.is_absolute() and TARGET_DUMP_DIR:
         path = Path(TARGET_DUMP_DIR) / path
@@ -288,26 +335,21 @@ def _run_cdb(target_path: str, debugger_commands: str) -> str:
     if not path.exists():
         return f"ERROR: Target file not found: {path}"
 
-    # Support captured WinDbg output fixtures for cross-platform CI & demos
+    # Offline CI fixture support (.txt / .log / .out)
     if path.suffix.lower() in {".txt", ".log", ".out"}:
         return path.read_text(encoding="utf-8", errors="replace")
 
-    cdb_bin = os.getenv("CDB_PATH") or shutil.which("cdb.exe") or shutil.which("cdb")
-    if not cdb_bin:
-        return (
-            "ERROR: cdb.exe not found on PATH. Install Windows Debugging Tools or set CDB_PATH "
-            "(or pass a captured WinDbg output .txt fixture for offline/Linux CI testing)."
+    cmds = [c.strip() for c in debugger_commands.split(";") if c.strip()]
+    try:
+        return run_cdb(
+            str(path),
+            cmds,
+            pdb_path=pdb_path,
+            timeout_sec=timeout_sec,
         )
+    except Exception as exc:
+        return f"ERROR: {exc}"
 
-    cmd = [cdb_bin, "-z", str(path)]
-    if TARGET_SYMBOL_PATH:
-        cmd += ["-y", TARGET_SYMBOL_PATH]
-    if TARGET_REPO_PATH:
-        cmd += ["-srcpath", TARGET_REPO_PATH]
-    cmd += ["-c", f"{debugger_commands}; q"]
-
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    return proc.stdout
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -354,6 +396,84 @@ def analyze_dump_triage(target_path: str) -> dict:
         "raw_excerpt": raw[:2500],
     }
 
+def _parse_hex_kb_or_int(val: str) -> int:
+    """Parse WinDbg '!heap -s' hex/decimal byte counts (e.g. '1a400' or '24576')."""
+    s = val.strip().replace(",", "")
+    if not s:
+        return 0
+    if s.startswith("0x") or any(c in "abcdefABCDEF" for c in s):
+        try:
+            return int(s, 16)
+        except ValueError:
+            return 0
+    try:
+        return int(s, 16)  # WinDbg '!heap -s' prints Committed/Reserved/Free in hex
+    except ValueError:
+        return 0
+
+
+def _parse_heap_summary(raw_output: str) -> list[dict]:
+    """Parse '!heap -s' table lines into sorted dicts (highest committed bytes first)."""
+    heaps: list[dict] = []
+    # Matches standard WinDbg '!heap -s' row:
+    # Heap     Flags   Reserv  Commit  Virt   Free  List  UCR  Virt  Lock  Fast
+    # 0000023d76d90000 00000002 00100000 00045000 ...
+    row_re = re.compile(
+        r"^\s*([0-9a-fA-F]{8,16})\s+"   # Heap handle
+        r"([0-9a-fA-F]+)\s+"            # Flags
+        r"([0-9a-fA-F]+)\s+"            # Reserved (hex)
+        r"([0-9a-fA-F]+)\s+"            # Committed (hex)
+        r"([0-9a-fA-F]+)\s+"            # Virtual (hex)
+        r"([0-9a-fA-F]+)",              # Free (hex)
+        re.MULTILINE,
+    )
+    for m in row_re.finditer(raw_output):
+        handle, flags, reserv, commit, virt, free = m.groups()
+        commit_bytes = _parse_hex_kb_or_int(commit)
+        heaps.append(
+            {
+                "heap_handle": handle,
+                "flags": flags,
+                "reserved_bytes": _parse_hex_kb_or_int(reserv),
+                "committed_bytes": commit_bytes,
+                "committed_mb": round(commit_bytes / (1024 * 1024), 2),
+                "free_bytes": _parse_hex_kb_or_int(free),
+            }
+        )
+    heaps.sort(key=lambda h: h["committed_bytes"], reverse=True)
+    return heaps
+
+
+def _parse_heap_stat(raw_output: str, top_n: int = 10) -> list[dict]:
+    """Parse WinDbg '!heap -stat -h <handle>' LFH Buckets info table into top_n rows."""
+    entries: list[dict] = []
+    # Matches:
+    #    144   20201    32      0  0 (32-20201,...)
+    #   2064   20099   166      0  0 (166-20099,...)
+    bucket_re = re.compile(
+        r"^\s*(\d+)\s+"      # Block size (bytes, decimal)
+        r"(\d+)\s+"          # Busy blocks (decimal)
+        r"(\d+)\s+"          # LFH segments
+        r"(\d+)\s+"          # Empty segments
+        r"(\d+)\s*\(",       # Affinity (before distribution parens)
+        re.MULTILINE,
+    )
+    for m in bucket_re.finditer(raw_output):
+        size_bytes, blocks, segs, empty_segs, _ = (int(g) for g in m.groups())
+        total_bytes = size_bytes * blocks
+        entries.append(
+            {
+                "block_size_bytes": size_bytes,
+                "block_size_hex": f"0x{size_bytes:x}",
+                "busy_blocks": blocks,
+                "segments": segs,
+                "empty_segments": empty_segs,
+                "approx_bytes": total_bytes,
+                "approx_mb": round(total_bytes / (1024 * 1024), 2),
+            }
+        )
+    entries.sort(key=lambda e: e["approx_bytes"], reverse=True)
+    return entries[:top_n]
 
 @mcp.tool()
 def inspect_memory_and_footprint(
@@ -362,16 +482,42 @@ def inspect_memory_and_footprint(
     """
     Analyze driver resident memory footprint or leak sources using WinDbg pool/heap commands.
     - mode='kernel_pool': runs !poolused 2 (and !poolfind <tag> if tag_or_heap is provided)
-    - mode='user_heap': runs !heap -s (and !heap -stat -h <heap> if tag_or_heap is provided)
+    - mode='user_heap': runs !heap -s and !heap -stat -h <heap> (auto-selects top heap if omitted)
     """
     if mode == "user_heap":
-        cmds = f"!heap -s; !heap -stat -h {tag_or_heap}" if tag_or_heap else "!heap -s"
-    else:
-        cmds = f"!poolused 2; !poolfind {tag_or_heap}" if tag_or_heap else "!poolused 2"
+        summary_raw = _run_cdb(target_path, "!heap -s")
+        if summary_raw.startswith("ERROR:"):
+            return {"error": summary_raw}
 
+        heaps = _parse_heap_summary(summary_raw)
+        selected_heap = tag_or_heap or (heaps[0]["heap_handle"] if heaps else "")
+
+        top_alloc_sizes: list[dict] = []
+        if selected_heap:
+            stat_raw = _run_cdb(target_path, f"!heap -stat -h {selected_heap}")
+            if not stat_raw.startswith("ERROR:"):
+                top_alloc_sizes = _parse_heap_stat(stat_raw, top_n=10)
+
+        return {
+            "mode": "user_heap",
+            "filter": tag_or_heap or "auto_top_heap",
+            "heap_count": len(heaps),
+            "heaps": heaps[:5],
+            "top_heap_handle": selected_heap or None,
+            "top_alloc_sizes": top_alloc_sizes,
+            "next_step_hint": (
+                "If one or two block sizes dominate busy_blocks/approx_mb, "
+                "inspect sampled blocks with !heap -flt s <block_size_hex> and dps <addr> "
+                "to identify owning C++ vtables."
+            ),
+        }
+
+    # kernel_pool mode (unchanged)
+    cmds = f"!poolused 2; !poolfind {tag_or_heap}" if tag_or_heap else "!poolused 2"
     raw = _run_cdb(target_path, cmds)
     if raw.startswith("ERROR:"):
         return {"error": raw}
+
     pool_entries = []
     for line in raw.splitlines():
         m = re.match(
@@ -397,20 +543,85 @@ def inspect_memory_and_footprint(
         "raw_excerpt": raw[:2500],
     }
 
-    # pool_lines = [
-    #     line.strip()
-    #     for line in raw.splitlines()
-    #     if re.match(r"^[A-Za-z0-9_]{4}\s+\d+\s+", line.strip())
-    # ]
-    # vtable_hits = re.findall(r"\S+!\S+::`vftable'", raw)
 
-    # return {
-    #     "mode": mode,
-    #     "filter": tag_or_heap or "none",
-    #     "top_pool_allocations": pool_lines[:10],
-    #     "detected_cpp_vtables": sorted(set(vtable_hits))[:10],
-    #     "raw_excerpt": raw[:2500],
-    # }
+@mcp.tool()
+def inspect_heap_block_type(
+    target_path: str,
+    heap_handle: str,
+    block_size_hex: str,
+    sample_count: int = 5,
+    include_dt: bool = True,
+    pdb_path: str | None = None,
+) -> dict:
+    """
+    Given a dominant heap handle and block size (hex, e.g. '0x90' or '90') from
+    inspect_memory_and_footprint(mode='user_heap'), list matching busy blocks,
+    run dps on their user pointers (+0x10 past _HEAP_ENTRY) to identify owning
+    C++ vtables, and optionally run dt on the detected class types.
+    """
+    size_arg = block_size_hex.lower().removeprefix("0x").lstrip("0") or "0"
+    target_size = int(size_arg, 16)
+
+    raw = _run_cdb(target_path, f"!heap -a {heap_handle}", pdb_path=pdb_path)
+    if raw.startswith("ERROR:"):
+        return {"error": raw}
+
+    entry_re = re.compile(
+        r"^\s*([0-9a-fA-F]{8,16}):\s+[0-9a-fA-F]+\s*\.\s*([0-9a-fA-F]+)\s+\[[^\]]+\]\s*-\s*busy",
+        re.MULTILINE,
+    )
+    sampled_user_ptrs: list[str] = []
+    for m in entry_re.finditer(raw):
+        entry_addr_hex, block_size_str = m.group(1), m.group(2)
+        if int(block_size_str, 16) == target_size:
+            user_ptr = int(entry_addr_hex, 16) + 0x10
+            sampled_user_ptrs.append(f"0x{user_ptr:x}")
+        if len(sampled_user_ptrs) >= sample_count:
+            break
+
+    if not sampled_user_ptrs:
+        return {
+            "heap_handle": heap_handle,
+            "block_size_hex": f"0x{size_arg}",
+            "sampled_blocks": 0,
+            "detected_vtables": [],
+            "type_layouts": {},
+        }
+
+    dps_cmds = "; ".join(f"dps {addr} L4" for addr in sampled_user_ptrs)
+    dps_raw = _run_cdb(target_path, dps_cmds, pdb_path=pdb_path)
+    dps_clean = "\n".join(_strip_cdb_noise(dps_raw.splitlines()))
+
+    vtables = sorted(set(re.findall(r"\S+!\S+::`vftable'", dps_clean)))
+
+    # Automatically run dt on up to 2 detected non-STL/control-block types first
+    type_layouts: dict[str, str] = {}
+    if include_dt and vtables:
+        candidate_types = [
+            vt.removesuffix("::`vftable'")
+            for vt in vtables
+            if "_Ref_count" not in vt
+        ]
+        # Fall back to the first vtable if only _Ref_count_* was seen
+        if not candidate_types:
+            candidate_types = [vtables[0].removesuffix("::`vftable'")]
+
+        dt_targets = candidate_types[:2]
+        dt_cmds = "; ".join(f"dt {t}" for t in dt_targets)
+        dt_raw = _run_cdb(target_path, dt_cmds, pdb_path=pdb_path)
+        dt_clean = "\n".join(_strip_cdb_noise(dt_raw.splitlines()))
+        type_layouts["types_queried"] = ", ".join(dt_targets)
+        type_layouts["dt_output"] = dt_clean[:1200]
+
+    return {
+        "heap_handle": heap_handle,
+        "block_size_hex": f"0x{size_arg}",
+        "sampled_blocks": len(sampled_user_ptrs),
+        "sample_addresses": sampled_user_ptrs,
+        "detected_vtables": vtables,
+        "type_layouts": type_layouts,
+        "raw_dps_excerpt": dps_clean[:800],
+    }
 
 
 @mcp.tool()
@@ -443,7 +654,7 @@ def query_windbg_runbooks(query: str) -> list[dict]:
     terms = [t.lower() for t in re.findall(r"\w+", query) if len(t) > 2]
     results = []
 
-    for rdir in RUNBOOK_DIRS:
+    for rdir in PLAYBOOKS_DIRS:
         if not rdir.exists():
             continue
         for md_file in rdir.glob("*.md"):
