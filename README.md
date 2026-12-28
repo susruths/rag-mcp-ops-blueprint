@@ -171,6 +171,7 @@ WinDbg is just the worked example. Because domain rules live in `data/` and mech
 3. **Attach your profiles** — Keep component-specific identifiers, tags, and known failure cards in JSON/Markdown right next to your production repo (`<TARGET_REPO_PATH>/docs/triage/`).
 
 ---
+> **Companion Write-Up:** Read the full architectural walkthrough and design rationale in [Don't Write Another Prompt — Build a Reusable, Deterministic Diagnostic Engine](https://www.linkedin.com/pulse/practical-blueprint-packaging-expert-engineering-team-sudhakaran-byegc)
 
 ## License
 
