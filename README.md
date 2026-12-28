@@ -174,4 +174,4 @@ WinDbg is just the worked example. Because domain rules live in `data/` and mech
 
 ## License
 
-Add your preferred license (e.g., MIT or Apache-2.0) here.
+MIT.
